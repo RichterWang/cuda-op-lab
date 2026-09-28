@@ -21,6 +21,11 @@ using cuda_op_lab::flash_attention::launch_attention_fused_row;
 using cuda_op_lab::flash_attention::launch_attention_unfused;
 using cuda_op_lab::flash_attention::query_fused_row;
 using cuda_op_lab::flash_attention::unfused_workspace_bytes;
+using cuda_op_lab::flash_attention::FusedTilingInfo;
+using cuda_op_lab::flash_attention::fused_tiling_supported;
+using cuda_op_lab::flash_attention::launch_attention_fusedtiling;
+using cuda_op_lab::flash_attention::query_fused_tiling;
+using cuda_op_lab::flash_attention::query_fused_tiling; 
 
 constexpr int kWarmupIters = 3;
 constexpr int kTimedIters = 10;
@@ -228,6 +233,12 @@ void run_fused_row(void* context)
     launch_attention_fused_row(buffers.q, buffers.k, buffers.v, buffers.o, buffers.shape, buffers.causal, nullptr);
 }
 
+void run_fused_tiling(void* context)
+{
+    Buffers& buffers = *static_cast<Buffers*>(context);
+    launch_attention_fusedtiling(buffers.q, buffers.k, buffers.v, buffers.o, buffers.shape, buffers.causal, nullptr);    
+}
+
 }  // namespace
 
 int main()
@@ -243,6 +254,7 @@ int main()
     std::printf("HBM GB is the algorithmic traffic, not a profiler reading: v0 includes the fp32 score matrix, fused kernels do not.\n");
     std::printf("accuracy: ulp is the pass/fail number, measured at the row scale (not per element -- attention output cancels), tolerance %.1f\n\n", kUlpTolerance);
 
+    // v1 configuration printing
     std::printf("v1 configuration (local_bytes must be 0, or the output accumulator spilled):\n");
     std::printf("  %10s %10s %8s %14s %8s %8s %12s\n", "head_dim", "block", "tile_n", "shared/block", "regs", "local", "blocks/SM");
     for (int head_dim : {64, 128})
@@ -256,6 +268,22 @@ int main()
         std::printf("  %10d %10d %8d %12dB %8d %7dB %12d\n", head_dim, info.block_size, info.tile_n, info.shared_bytes_per_block, info.registers_per_thread, info.local_bytes_per_thread, info.max_blocks_per_sm);
     }
     std::printf("\n");
+
+    // v2 configuration printing
+    std::printf("v2 configuration (dynamic shared, bank-conflict-free K reads):\n");
+    std::printf("  %10s %10s %8s %14s %8s %8s %12s\n", "head_dim", "block", "tile_kv", "shared/block", "regs", "local", "blocks/SM");
+    for (int head_dim : {64, 128}) {
+        const FusedTilingInfo info = query_fused_tiling(head_dim);
+        if (!info.supported) {
+            std::printf("  %10d   unsupported\n", head_dim);
+            continue;
+        }
+        std::printf("  %10d %10d %8d %12dB %8d %7dB %12d\n",
+                    head_dim, info.block_size, info.tile_kv,
+                    info.shared_bytes_per_block, info.registers_per_thread,
+                    info.local_bytes_per_thread, info.max_blocks_per_sm);
+    }
+    std::printf("\n");    
 
     bool all_passed = true;
 
@@ -299,20 +327,27 @@ int main()
                 CUDA_CHECK(cudaMemcpy(device_k, host_k.data(), bytes, cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(device_v, host_v.data(), bytes, cudaMemcpyHostToDevice));
 
+                Buffers buffers{device_q, device_k, device_v, device_o, workspace, shape, causal};
+
                 struct Entry
                 {
                     const char* name;
-                    bool fused;
+                    void (*func)(void*);
+                    bool (*supported)(int);
                 };
-                const Entry entries[] = {{"v0_unfused", false}, {"v1_fused_row", true}};
+
+                const Entry entries[] = {
+                    {"v0_unfused", run_unfused, [](int){return true; }}, 
+                    {"v1_fused_row", run_fused_row, fused_row_supported},
+                    {"v2_fused_tiled", run_fused_tiling, fused_tiling_supported}
+                };
 
                 for (const Entry& entry : entries)
                 {
-                    if (entry.fused && !fused_row_supported(head_dim)) continue;
+                    if (!entry.supported(head_dim)) continue;
 
                     CUDA_CHECK(cudaMemset(device_o, 0, bytes));
-                    if (entry.fused) launch_attention_fused_row(device_q, device_k, device_v, device_o, shape, causal, nullptr);
-                    else launch_attention_unfused(device_q, device_k, device_v, device_o, workspace, shape, causal, nullptr);
+                    entry.func(&buffers);
                     CUDA_CHECK(cudaDeviceSynchronize());
                     CUDA_CHECK(cudaMemcpy(host_o.data(), device_o, bytes, cudaMemcpyDeviceToHost));
 
@@ -371,8 +406,7 @@ int main()
 
         const double flops = attention_flops(shape, item.causal);
 
-        std::printf("batch=%d heads=%d seq=%d head_dim=%d causal=%s (%s)\n", shape.batch, shape.heads, shape.seq_len, shape.head_dim,
-                    item.causal ? "yes" : "no", item.note);
+        std::printf("batch=%d heads=%d seq=%d head_dim=%d causal=%s (%s)\n", shape.batch, shape.heads, shape.seq_len, shape.head_dim, item.causal ? "yes" : "no", item.note);
         std::printf("  %-16s %10s %10s %10s %10s\n", "kernel", "ms", "TFLOPS", "HBM GB", "speedup");
 
         float baseline_ms = 0.0f;
@@ -385,22 +419,29 @@ int main()
         }
         else
         {
-            std::printf("  %-16s %10s %10s %10.3f %10s   (workspace %.1f GB exceeds the %.1f GB cap)\n", "v0_unfused", "-", "-",
-                        (qkvo_bytes(shape) + unfused_score_bytes(shape)) / 1.0e9, "-", workspace_bytes / 1.0e9, kMaxWorkspaceBytes / 1.0e9);
+            std::printf("  %-16s %10s %10s %10.3f %10s   (workspace %.1f GB exceeds the %.1f GB cap)\n", "v0_unfused", "-", "-", (qkvo_bytes(shape) + unfused_score_bytes(shape)) / 1.0e9, "-", workspace_bytes / 1.0e9, kMaxWorkspaceBytes / 1.0e9);
         }
 
         if (fused_row_supported(shape.head_dim))
         {
             const float ms = time_iterations(run_fused_row, &buffers);
-            const double kv_reread = 2.0 * shape.batch * shape.heads * static_cast<double>(shape.seq_len) * shape.seq_len * shape.head_dim *
-                                     sizeof(__nv_bfloat16) * (item.causal ? 0.5 : 1.0);
+            const double kv_reread = 2.0 * shape.batch * shape.heads * static_cast<double>(shape.seq_len) * shape.seq_len * shape.head_dim * sizeof(__nv_bfloat16) * (item.causal ? 0.5 : 1.0);
             const double gb = (qkvo_bytes(shape) + kv_reread) / 1.0e9;
 
             std::printf("  %-16s %10.3f %10.2f %10.3f", "v1_fused_row", ms, flops / (ms / 1.0e3) / 1.0e12, gb);
-            if (run_v0)
-                std::printf(" %9.2fx\n", baseline_ms / ms);
-            else
-                std::printf(" %10s\n", "-");
+            if (run_v0) std::printf(" %9.2fx\n", baseline_ms / ms);
+            else std::printf(" %10s\n", "-");
+        }
+
+        if (fused_tiling_supported(shape.head_dim))
+        {
+            const float ms = time_iterations(run_fused_tiling, &buffers);
+            const double kv_reread = 2.0 * shape.batch * shape.heads * static_cast<double>(shape.seq_len) * shape.seq_len * shape.head_dim * sizeof(__nv_bfloat16) * (item.causal ? 0.5 : 1.0);
+            const double gb = (qkvo_bytes(shape) + kv_reread) / 1.0e9;
+
+            std::printf("  %-16s %10.3f %10.2f %10.3f", "v2_fused_tiled", ms, flops / (ms / 1.0e3) / 1.0e12, gb);
+            if (run_v0) std::printf(" %9.2fx\n", baseline_ms / ms);
+            else std::printf(" %10s\n", "-");
         }
 
         std::printf("\n");

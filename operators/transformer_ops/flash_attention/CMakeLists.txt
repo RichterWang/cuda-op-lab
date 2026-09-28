@@ -27,6 +27,9 @@ add_flash_attention_kernel(flash_attention_v0 kernels/v0_unfused.cu)
 # v1: fused, one block per query row, online softmax
 add_flash_attention_kernel(flash_attention_v1 kernels/v1_fused_row.cu)
 
+# v2: fused, and tiling
+add_flash_attention_kernel(flash_attention_v2 kernels/v2_fusedtiled.cu)
+
 add_executable(bench_flash_attention
   benchmark/bench_flash_attention.cu
 )
@@ -35,6 +38,7 @@ target_link_libraries(bench_flash_attention PRIVATE
   flash_attention
   flash_attention_v0
   flash_attention_v1
+  flash_attention_v2
 )
 
 add_test(NAME flash_attention_bench

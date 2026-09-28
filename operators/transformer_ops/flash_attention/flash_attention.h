@@ -41,7 +41,6 @@ bool fused_row_supported(int head_dim);
 // V1 implmentation
 void launch_attention_fused_row(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* o, const AttentionShape& shape, bool causal, cudaStream_t stream = nullptr);
 
-// v1 compiled param, for a given head_dim, from the occupancy API.
 struct FusedRowInfo
 {
     bool supported;
@@ -54,5 +53,22 @@ struct FusedRowInfo
 };
 
 FusedRowInfo query_fused_row(int head_dim);
+
+// v2 implmentation
+void launch_attention_fusedtiling(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* o, const AttentionShape& shape, bool causal, cudaStream_t stream = nullptr);
+
+struct FusedTilingInfo
+{
+    bool supported;
+    int block_size;
+    int tile_kv;  // key/value rows resident in shared memory at once
+    int shared_bytes_per_block; // key info
+    int registers_per_thread;
+    int local_bytes_per_thread;  // must be 0, or the output accumulator spilled
+    int max_blocks_per_sm;
+};
+
+bool fused_tiling_supported(int head_dim);
+FusedTilingInfo query_fused_tiling(int head_dim);
 
 }  // namespace cuda_op_lab::flash_attention
