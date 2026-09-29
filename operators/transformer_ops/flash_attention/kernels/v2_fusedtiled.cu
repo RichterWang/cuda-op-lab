@@ -16,6 +16,12 @@ namespace{
 // dynamic shared mem(128 spill)
 extern __shared__ char dynamic_smem[];
 
+constexpr int fusedtiling_smem_bytes(int head_dim)
+{
+    return (blocksize / WRAP) * head_dim * 4 + 2 * tileKV * head_dim * 2 + tileKV * head_dim * 2 + (blocksize / WRAP) * tileKV * 4;
+}
+// which : smem64 = 28672 / smem128 = 55296
+
 // cp.async function:
 __device__ __forceinline__ void cp_async_16_zfill(void *sharedptr, const void *baseptr, bool valid)
 {
@@ -88,7 +94,6 @@ void __global__ attention_kernel_fusedtiling(const __nv_bfloat16* __restrict__ Q
     // define the index
     int warp_index = threadIdx.x / WRAP;
     int lane_index = threadIdx.x % WRAP;
-    int query_row =  krow * blockIdx.x + warp_index;
     int bh = blockIdx.y;
 
     // current offset
@@ -190,7 +195,7 @@ void __global__ attention_kernel_fusedtiling(const __nv_bfloat16* __restrict__ Q
         int score_row_thread = warp_index;
         int score_col_thread = lane_index * 2;
         int key = lane_index & (k_chunks - 1); // swizzle key
-        float2 score_sum = {0.0f, 0.0f}; // each thread caculate 2 score elements
+        float score_sum[2] = {0.0f}; // each thread caculate 2 score elements
 
         #pragma unroll
         for(int offset_index = 0; offset_index < k_chunks; offset_index ++)
@@ -216,7 +221,7 @@ void __global__ attention_kernel_fusedtiling(const __nv_bfloat16* __restrict__ Q
             }
         }
 
-        *reinterpret_cast<float2*>(&score[score_row_thread * tileKV + score_col_thread]) = score_sum;
+        *reinterpret_cast<float2*>(&score[score_row_thread * tileKV + score_col_thread]) = make_float2(score_sum[0], score_sum[1]);
 
         __syncthreads();
         cp_async_wait<1>();
@@ -269,6 +274,8 @@ void __global__ attention_kernel_fusedtiling(const __nv_bfloat16* __restrict__ Q
 
             __syncwarp();
         }
+
+        __syncthreads();
     }
 
     // cacualte final round offset
@@ -296,7 +303,7 @@ void __global__ attention_kernel_fusedtiling(const __nv_bfloat16* __restrict__ Q
     int score_row_thread = warp_index;
     int score_col_thread = lane_index * 2;
     int key = lane_index & (k_chunks - 1); // swizzle key
-    float2 score_sum = {0.0f, 0.0f}; // each thread caculate 2 score elements
+    float score_sum[2] = {0.0f}; // each thread caculate 2 score elements
 
     #pragma unroll
     for(int offset_index = 0; offset_index < k_chunks; offset_index ++)
@@ -328,10 +335,10 @@ void __global__ attention_kernel_fusedtiling(const __nv_bfloat16* __restrict__ Q
     const int kr0 = (nums_loop - 1) * tileKV + score_col_thread;
     const int kr1 = kr0 + 1;
 
-    if(kr0 > kv_limit) score_sum.x = -FLT_MAX;
-    if(kr1 > kv_limit) score_sum.y = -FLT_MAX;
+    if(kr0 > kv_limit) score_sum[0] = -FLT_MAX;
+    if(kr1 > kv_limit) score_sum[1] = -FLT_MAX;
 
-    *reinterpret_cast<float2*>(&score[score_row_thread * tileKV + score_col_thread]) = score_sum;
+    *reinterpret_cast<float2*>(&score[score_row_thread * tileKV + score_col_thread]) = make_float2(score_sum[0], score_sum[1]);
 
     __syncthreads();
     cp_async_wait<0>();
@@ -414,18 +421,15 @@ void launch_attention_fusedtiling(const __nv_bfloat16* Q, const __nv_bfloat16* K
 
     const float scale = default_scale(shape.head_dim);
 
-    constexpr int smem64  = 8 * 64 * 4 + 2 * 64 * 64 * 2 + 64 * 64 * 2 + 8 * 64 * 4;     // 28672
-    constexpr int smem128 = 8 * 128 * 4 + 2 * 64 * 128 * 2 + 64 * 128 * 2 + 8 * 64 * 4;  // 55296
-
     switch(shape.head_dim)
     {
         case 64 : {
-            constexpr int smem = smem64;
+            constexpr int smem = fusedtiling_smem_bytes(64);
             attention_kernel_fusedtiling<64><<<grid, blocksize, smem, stream>>>(Q, K, V, O, shape.seq_len, scale, casual);
             break;
         }
         case 128 : {
-            constexpr int smem = smem128;
+            constexpr int smem = fusedtiling_smem_bytes(128);
             cudaFuncSetAttribute(attention_kernel_fusedtiling<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); // reset shared mem upper
             attention_kernel_fusedtiling<128><<<grid, blocksize, smem, stream>>>(Q, K, V, O, shape.seq_len, scale, casual);
             break;
@@ -438,23 +442,26 @@ void launch_attention_fusedtiling(const __nv_bfloat16* Q, const __nv_bfloat16* K
 FusedTilingInfo query_fused_tiling(int head_dim)
 {
     FusedTilingInfo info{};
-    info.supported = head_dim == 64 || head_dim == 128 ? true : false;
+    info.supported = (head_dim == 64 || head_dim == 128);
     if (!info.supported) return info;
 
     info.block_size = blocksize;
     info.tile_kv = tileKV;
 
-    cudaFuncAttributes attributes{};
-    if (head_dim == 64) cudaFuncGetAttributes(&attributes, reinterpret_cast<const void*>(attention_kernel_fusedtiling<64>));
-    else cudaFuncGetAttributes(&attributes, reinterpret_cast<const void*>(attention_kernel_fusedtiling<128>));
+    const int dynamic_bytes = (head_dim == 64) ? fusedtiling_smem_bytes(64) : fusedtiling_smem_bytes(128);
+    const void* func = (head_dim == 64) ? reinterpret_cast<const void*>(attention_kernel_fusedtiling<64>) : reinterpret_cast<const void*>(attention_kernel_fusedtiling<128>);
 
-    info.shared_bytes_per_block = static_cast<int>(attributes.sharedSizeBytes);
+    if (dynamic_bytes > 48 * 1024) cudaFuncSetAttribute(func, cudaFuncAttributeMaxDynamicSharedMemorySize, dynamic_bytes);
+
+    cudaFuncAttributes attributes{};
+    cudaFuncGetAttributes(&attributes, func);
+
+    info.shared_bytes_per_block = static_cast<int>(attributes.sharedSizeBytes) + dynamic_bytes;
     info.registers_per_thread = attributes.numRegs;
     info.local_bytes_per_thread = static_cast<int>(attributes.localSizeBytes);
 
     int blocks = 0;
-    if (head_dim == 64) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, reinterpret_cast<const void*>(attention_kernel_fusedtiling<64>), blocksize, 0);
-    else cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, reinterpret_cast<const void*>(attention_kernel_fusedtiling<128>), blocksize, 0);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, func, blocksize, dynamic_bytes);
     info.max_blocks_per_sm = blocks;
 
     return info;

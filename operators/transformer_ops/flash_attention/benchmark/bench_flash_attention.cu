@@ -22,10 +22,8 @@ using cuda_op_lab::flash_attention::launch_attention_unfused;
 using cuda_op_lab::flash_attention::query_fused_row;
 using cuda_op_lab::flash_attention::unfused_workspace_bytes;
 using cuda_op_lab::flash_attention::FusedTilingInfo;
-using cuda_op_lab::flash_attention::fused_tiling_supported;
 using cuda_op_lab::flash_attention::launch_attention_fusedtiling;
 using cuda_op_lab::flash_attention::query_fused_tiling;
-using cuda_op_lab::flash_attention::query_fused_tiling; 
 
 constexpr int kWarmupIters = 3;
 constexpr int kTimedIters = 10;
@@ -339,7 +337,7 @@ int main()
                 const Entry entries[] = {
                     {"v0_unfused", run_unfused, [](int){return true; }}, 
                     {"v1_fused_row", run_fused_row, fused_row_supported},
-                    {"v2_fused_tiled", run_fused_tiling, fused_tiling_supported}
+                    {"v2_fused_tiled", run_fused_tiling, [](int head_dim){return head_dim == 64 || head_dim == 128 ? true : false;}}
                 };
 
                 for (const Entry& entry : entries)
@@ -433,7 +431,7 @@ int main()
             else std::printf(" %10s\n", "-");
         }
 
-        if (fused_tiling_supported(shape.head_dim))
+        if (shape.head_dim == 64 || shape.head_dim == 128)
         {
             const float ms = time_iterations(run_fused_tiling, &buffers);
             const double kv_reread = 2.0 * shape.batch * shape.heads * static_cast<double>(shape.seq_len) * shape.seq_len * shape.head_dim * sizeof(__nv_bfloat16) * (item.causal ? 0.5 : 1.0);

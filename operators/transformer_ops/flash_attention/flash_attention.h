@@ -68,7 +68,6 @@ struct FusedTilingInfo
     int max_blocks_per_sm;
 };
 
-bool fused_tiling_supported(int head_dim);
 FusedTilingInfo query_fused_tiling(int head_dim);
 
 }  // namespace cuda_op_lab::flash_attention
