@@ -275,7 +275,7 @@ void __global__ attention_kernel_fusedtiling(const __nv_bfloat16* __restrict__ Q
             __syncwarp();
         }
 
-        __syncthreads();
+        __syncthreads(); // wait for next K and V write in
     }
 
     // cacualte final round offset
@@ -447,6 +447,7 @@ FusedTilingInfo query_fused_tiling(int head_dim)
 
     info.block_size = blocksize;
     info.tile_kv = tileKV;
+    info.rows_per_block = blocksize / WRAP;
 
     const int dynamic_bytes = (head_dim == 64) ? fusedtiling_smem_bytes(64) : fusedtiling_smem_bytes(128);
     const void* func = (head_dim == 64) ? reinterpret_cast<const void*>(attention_kernel_fusedtiling<64>) : reinterpret_cast<const void*>(attention_kernel_fusedtiling<128>);
@@ -464,7 +465,41 @@ FusedTilingInfo query_fused_tiling(int head_dim)
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, func, blocksize, dynamic_bytes);
     info.max_blocks_per_sm = blocks;
 
+    // Report the budget blocks/SM is competing for
+    int device = 0;
+    cudaGetDevice(&device);
+    int shared_per_sm = 0;
+    cudaDeviceGetAttribute(&shared_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device);
+    info.device_shared_bytes_per_sm = shared_per_sm;
+    info.shared_limited_blocks_per_sm = (info.shared_bytes_per_block > 0) ? shared_per_sm / info.shared_bytes_per_block : 0;
+
     return info;
+}
+
+// v2 traffic: 
+double fused_tiling_hbm_bytes(const AttentionShape& shape, bool causal)
+{
+    constexpr int krow = blocksize / WRAP;
+
+    const double element = static_cast<double>(sizeof(__nv_bfloat16));
+    const int slabs = shape.batch * shape.heads;
+    const int row_blocks = (shape.seq_len + krow - 1) / krow;
+
+    // Q read once, O written once.
+    double bytes = 2.0 * slabs * shape.seq_len * shape.head_dim * element;
+
+    // K/V tiles, summed over the blocks that actually load them.
+    double kv_tiles = 0.0;
+    for (int block = 0; block < row_blocks; ++block)
+    {
+        const int q_max = block * krow + krow - 1;
+        const int key_limit = causal ? ((q_max < shape.seq_len - 1) ? q_max : shape.seq_len - 1) : (shape.seq_len - 1);
+        kv_tiles += static_cast<double>((key_limit + tileKV) / tileKV);
+    }
+
+    bytes += 2.0 * slabs * kv_tiles * tileKV * shape.head_dim * element;
+
+    return bytes;
 }
 
 }

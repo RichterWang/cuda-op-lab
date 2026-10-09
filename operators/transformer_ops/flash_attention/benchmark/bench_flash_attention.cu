@@ -24,6 +24,7 @@ using cuda_op_lab::flash_attention::unfused_workspace_bytes;
 using cuda_op_lab::flash_attention::FusedTilingInfo;
 using cuda_op_lab::flash_attention::launch_attention_fusedtiling;
 using cuda_op_lab::flash_attention::query_fused_tiling;
+using cuda_op_lab::flash_attention::fused_tiling_hbm_bytes;
 
 constexpr int kWarmupIters = 3;
 constexpr int kTimedIters = 10;
@@ -269,17 +270,23 @@ int main()
 
     // v2 configuration printing
     std::printf("v2 configuration (dynamic shared, bank-conflict-free K reads):\n");
-    std::printf("  %10s %10s %8s %14s %8s %8s %12s\n", "head_dim", "block", "tile_kv", "shared/block", "regs", "local", "blocks/SM");
+    std::printf("  %10s %10s %8s %8s %14s %8s %8s %12s %12s\n", "head_dim", "block", "tile_kv", "q_rows", "shared/block", "regs", "local", "blocks/SM", "smem-capped");
     for (int head_dim : {64, 128}) {
         const FusedTilingInfo info = query_fused_tiling(head_dim);
         if (!info.supported) {
             std::printf("  %10d   unsupported\n", head_dim);
             continue;
         }
-        std::printf("  %10d %10d %8d %12dB %8d %7dB %12d\n",
-                    head_dim, info.block_size, info.tile_kv,
+        std::printf("  %10d %10d %8d %8d %12dB %8d %7dB %12d %12d\n",
+                    head_dim, info.block_size, info.tile_kv, info.rows_per_block,
                     info.shared_bytes_per_block, info.registers_per_thread,
-                    info.local_bytes_per_thread, info.max_blocks_per_sm);
+                    info.local_bytes_per_thread, info.max_blocks_per_sm,
+                    info.shared_limited_blocks_per_sm);
+    }
+    {
+        const FusedTilingInfo info = query_fused_tiling(64);
+        std::printf("  shared budget: %d B/SM. smem-capped is that budget divided by shared/block;\n", info.device_shared_bytes_per_sm);
+        std::printf("  if blocks/SM is lower, registers or the warp limit bind first.\n");
     }
     std::printf("\n");    
 
@@ -434,8 +441,9 @@ int main()
         if (shape.head_dim == 64 || shape.head_dim == 128)
         {
             const float ms = time_iterations(run_fused_tiling, &buffers);
-            const double kv_reread = 2.0 * shape.batch * shape.heads * static_cast<double>(shape.seq_len) * shape.seq_len * shape.head_dim * sizeof(__nv_bfloat16) * (item.causal ? 0.5 : 1.0);
-            const double gb = (qkvo_bytes(shape) + kv_reread) / 1.0e9;
+            // v2 shares each K/V tile across the 8 query rows in a block, so the
+            // re-read is 1/8 of v1's -- it cannot reuse v1's per-row formula.
+            const double gb = fused_tiling_hbm_bytes(shape, item.causal) / 1.0e9;
 
             std::printf("  %-16s %10.3f %10.2f %10.3f", "v2_fused_tiled", ms, flops / (ms / 1.0e3) / 1.0e12, gb);
             if (run_v0) std::printf(" %9.2fx\n", baseline_ms / ms);

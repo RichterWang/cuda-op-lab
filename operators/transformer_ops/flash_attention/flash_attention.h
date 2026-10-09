@@ -61,13 +61,21 @@ struct FusedTilingInfo
 {
     bool supported;
     int block_size;
-    int tile_kv;  // key/value rows resident in shared memory at once
+    int tile_kv;        // key/value rows resident in shared memory at once
+    int rows_per_block; // query rows served by one block -- divides the K/V re-read
     int shared_bytes_per_block; // key info
     int registers_per_thread;
     int local_bytes_per_thread;  // must be 0, or the output accumulator spilled
     int max_blocks_per_sm;
+    int device_shared_bytes_per_sm;   // the budget max_blocks_per_sm is competing for
+    int shared_limited_blocks_per_sm; // budget / shared_bytes_per_block, ignoring registers
 };
 
 FusedTilingInfo query_fused_tiling(int head_dim);
+
+// Algorithmic DRAM traffic of v2: Q/O touched once, K/V re-read once per block
+// (not once per query row -- a block of rows_per_block queries shares each tile).
+// Counts whole tiles, matching the kernel's loop trip count exactly.
+double fused_tiling_hbm_bytes(const AttentionShape& shape, bool causal);
 
 }  // namespace cuda_op_lab::flash_attention

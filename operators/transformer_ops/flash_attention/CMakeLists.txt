@@ -44,3 +44,16 @@ target_link_libraries(bench_flash_attention PRIVATE
 add_test(NAME flash_attention_bench
   COMMAND bench_flash_attention
 )
+
+# ncu entry point for v2. Links only v2 so the mangled name is unambiguous, and
+# launches once by default so --launch-count 1 needs no --launch-skip arithmetic.
+# Deliberately not registered with add_test: this is a profiling tool, not a
+# regression check.
+add_executable(profile_flash_attention_v2
+  benchmark/profile_v2.cu
+)
+
+target_link_libraries(profile_flash_attention_v2 PRIVATE
+  flash_attention
+  flash_attention_v2
+)
