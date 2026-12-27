@@ -23,6 +23,8 @@ target_link_libraries(bench_sgemm PRIVATE
   sgemm_v3 # reg tiled + expand thread per block
   sgemm_v4 # double buffering + vector write back + check bank conflict version
   sgemm_v4.1 # double buffering + asynchronous imply + bank conflict fix  
+  sgemm_v4.2 # 64x64x32 async tile with safe boundary handling
+  sgemm_advance # Ampere BF16x3 Tensor Core kernel
 )
 
 # sgemm naive add and link
@@ -125,4 +127,44 @@ target_link_libraries(sgemm_v4.1 PUBLIC
 
 set_target_properties(sgemm_v4.1 PROPERTIES
   CUDA_SEPARABLE_COMPILATION ON
-) 
+)
+
+add_library(sgemm_v4.2 STATIC
+  kernels/asynchronous_tile32.cu
+)
+
+target_include_directories(sgemm_v4.2 PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(sgemm_v4.2 PUBLIC
+  CUDA::cudart
+)
+
+set_target_properties(sgemm_v4.2 PROPERTIES
+  CUDA_SEPARABLE_COMPILATION ON
+)
+
+add_library(sgemm_advance STATIC
+  kernels/advance_dispatch.cpp
+  kernels/advance_kernel.cu
+  kernels/advance_padded.cu
+  kernels/advance_pipeline.cu
+  kernels/advance_barrier.cu
+  kernels/advance_prefetch.cu
+  kernels/advance_warp_specialized.cu
+)
+
+target_include_directories(sgemm_advance PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(sgemm_advance PUBLIC
+  CUDA::cudart
+)
+
+# The existing build cache may still target sm75; BF16 WMMA needs sm80+.
+set_target_properties(sgemm_advance PROPERTIES
+  CUDA_ARCHITECTURES 86
+  CUDA_SEPARABLE_COMPILATION ON
+)

@@ -2,9 +2,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -54,13 +56,14 @@ int main()
     // test if edge check work(?)
     constexpr int m = 1024;  
     constexpr int n = 512;
+    constexpr int max_n = n + 63;  // Leave room for the N-tail comparisons below.
     constexpr int k = 2048;
     constexpr int warmup = 5;   // warmup iterations
     constexpr int iterations = 30; // timed iterations
 
     // input matrices, host memory
     std::vector<float> h_a(m * k);
-    std::vector<float> h_b(k * n);
+    std::vector<float> h_b(k * max_n);
     // result for cpu,cublas, naive and shared memory kernel
     std::vector<float> h_cpu(m * n);
     std::vector<float> h_cublas(m * n);
@@ -70,6 +73,9 @@ int main()
     std::vector<float> h_vec_reg(m * n); 
     std::vector<float> h_double_buf(m * n);
     std::vector<float> h_async(m * n);
+    std::vector<float> h_async_tile32(m * n);
+    std::vector<float> h_advance(m * n), h_padded(m * n), h_pipeline(m * n), h_barrier(m * n), h_prefetch(m * n);
+    std::vector<float> h_variant(m * n);
 
     // random generation of input matrix
     std::mt19937 generator(42);
@@ -88,7 +94,7 @@ int main()
     { // cpy data from host to device
         check_cuda(cudaMalloc(&d_a, sizeof(float) * h_a.size()), "cudaMalloc(a)");
         check_cuda(cudaMalloc(&d_b, sizeof(float) * h_b.size()), "cudaMalloc(b)");
-        check_cuda(cudaMalloc(&d_c, sizeof(float) * h_cublas.size()), "cudaMalloc(c)");
+        check_cuda(cudaMalloc(&d_c, sizeof(float) * m * max_n), "cudaMalloc(c)");
 
         check_cuda(cudaMemcpy(d_a, h_a.data(), sizeof(float) * h_a.size(), cudaMemcpyHostToDevice), "copy a");
         check_cuda(cudaMemcpy(d_b, h_b.data(), sizeof(float) * h_b.size(), cudaMemcpyHostToDevice), "copy b");
@@ -235,6 +241,87 @@ int main()
             asynchronous_max_rel_error = std::max(asynchronous_max_rel_error, abs_error / denominator);
         }
         // asynchronous result check end
+
+        check_cuda(cudaMemset(d_c, 0, sizeof(float) * h_async_tile32.size()), "clear tile32 asynchronous c");
+        cuda_op_lab::sgemm::launch_sgemm_asynchronous_tile32(d_a, d_b, d_c, m, n, k);
+        check_cuda(cudaGetLastError(), "tile32 asynchronous kernel launch");
+        check_cuda(cudaDeviceSynchronize(), "tile32 asynchronous kernel synchronize");
+        check_cuda(cudaMemcpy(h_async_tile32.data(), d_c, sizeof(float) * h_async_tile32.size(), cudaMemcpyDeviceToHost), "copy tile32 asynchronous result");
+
+        float tile32_max_abs_error = 0.0f;
+        float tile32_max_rel_error = 0.0f;
+        for (size_t index = 0; index < h_cpu.size(); ++index)
+        {
+            const float abs_error = std::fabs(h_cpu[index] - h_async_tile32[index]);
+            const float denominator = std::max(1.0f, std::fabs(h_cpu[index]));
+            tile32_max_abs_error = std::max(tile32_max_abs_error, abs_error);
+            tile32_max_rel_error = std::max(tile32_max_rel_error, abs_error / denominator);
+        }
+
+        // A different shared layout must preserve every bit of the BF16x3 result.
+        // Poison C before each launch so a missing store cannot reuse a prior value.
+        auto check_bf16x3 = [&](auto launch, std::vector<float>& output) {
+            const int cols = static_cast<int>(output.size() / m);
+            check_cuda(cudaMemset(d_c, 0xff, output.size() * sizeof(float)), "poison BF16x3 output");
+            launch(d_a, d_b, d_c, m, cols, k, nullptr);
+            check_cuda(cudaGetLastError(), "BF16x3 launch");
+            check_cuda(cudaMemcpy(output.data(), d_c, output.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost), "copy BF16x3 result");
+            for (float value : output)
+                if (!std::isfinite(value)) throw std::runtime_error("non-finite BF16x3 result");
+        };
+        check_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance, h_advance);
+        check_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_padded, h_padded);
+        if (std::memcmp(h_advance.data(), h_padded.data(), h_advance.size() * sizeof(float)) != 0)
+            throw std::runtime_error("padded BF16x3 differs from the original");
+
+        check_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_pipeline, h_pipeline);
+        if (std::memcmp(h_padded.data(), h_pipeline.data(), h_padded.size() * sizeof(float)) != 0)
+            throw std::runtime_error("pipelined BF16x3 differs from padded");
+
+        check_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_barrier, h_barrier);
+        if (std::memcmp(h_pipeline.data(), h_barrier.data(), h_pipeline.size() * sizeof(float)) != 0)
+            throw std::runtime_error("barrier-optimized BF16x3 differs from pipeline");
+
+        check_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_prefetch, h_prefetch);
+        if (std::memcmp(h_barrier.data(), h_prefetch.data(), h_barrier.size() * sizeof(float)) != 0)
+            throw std::runtime_error("prefetched BF16x3 differs from barrier");
+
+        auto check_variant = [&](auto launch, const char* error) {
+            check_bf16x3(launch, h_variant);
+            if (std::memcmp(h_prefetch.data(), h_variant.data(), h_prefetch.size() * sizeof(float)) != 0)
+                throw std::runtime_error(error);
+        };
+        check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_warp_specialized,
+                               "warp-specialized BF16x3 differs from prefetch");
+        check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_staggered,
+                               "staggered BF16x3 differs from prefetch");
+        check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_fragments,
+                               "fragments BF16x3 differs from prefetch");
+        check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_split,
+                               "split BF16x3 differs from prefetch");
+        check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_combined,
+                               "combined BF16x3 differs from prefetch");
+        check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_mma,
+                               "mma BF16x3 differs from prefetch");
+        check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_tail,
+                               "tail BF16x3 differs from prefetch");
+        const char* choice = nullptr;
+        auto automatic = [&](const float* a, const float* b, float* c, int rows, int cols,
+                             int depth, cudaStream_t stream) {
+            choice = cuda_op_lab::sgemm::launch_sgemm_advance_auto(a, b, c, rows, cols, depth, stream);
+        };
+        check_variant(automatic, "automatic BF16x3 differs from prefetch");
+
+        float advance_max_abs_error = 0.0f;
+        float advance_max_rel_error = 0.0f;
+        for (size_t index = 0; index < h_cpu.size(); ++index)
+        {
+            const float abs_error = std::fabs(h_cpu[index] - h_advance[index]);
+            const float denominator = std::max(1.0f, std::fabs(h_cpu[index]));
+            advance_max_abs_error = std::max(advance_max_abs_error, abs_error);
+            advance_max_rel_error = std::max(advance_max_rel_error, abs_error / denominator);
+        }
 
         // warmup and caculate the time====================================================================================================
         // use cuda event to record time
@@ -386,7 +473,52 @@ int main()
         const float asynchronous_average_ms = asynchronous_elapsed_ms / iterations;
         const double asynchronous_gflops = 2.0 * static_cast<double>(m) * n * k / (asynchronous_average_ms * 1.0e6);
         // end asychronous warmup and timer
- 
+
+        for (int index = 0; index < warmup; ++index) cuda_op_lab::sgemm::launch_sgemm_asynchronous_tile32(d_a, d_b, d_c, m, n, k);
+        check_cuda(cudaGetLastError(), "tile32 asynchronous warmup launch");
+        check_cuda(cudaDeviceSynchronize(), "tile32 asynchronous warmup synchronize");
+        check_cuda(cudaEventRecord(start), "record tile32 asynchronous start");
+        for (int index = 0; index < iterations; ++index) cuda_op_lab::sgemm::launch_sgemm_asynchronous_tile32(d_a, d_b, d_c, m, n, k);
+        check_cuda(cudaGetLastError(), "tile32 asynchronous timed launch");
+        check_cuda(cudaEventRecord(stop), "record tile32 asynchronous stop");
+        check_cuda(cudaEventSynchronize(stop), "wait tile32 asynchronous stop");
+        float tile32_elapsed_ms = 0.0f;
+        check_cuda(cudaEventElapsedTime(&tile32_elapsed_ms, start, stop), "tile32 asynchronous elapsed time");
+        const float tile32_average_ms = tile32_elapsed_ms / iterations;
+        const double tile32_gflops = 2.0 * static_cast<double>(m) * n * k / (tile32_average_ms * 1.0e6);
+
+        auto time_bf16x3 = [&](auto launch, int cols) {
+            for (int i = 0; i < warmup; ++i) launch(d_a, d_b, d_c, m, cols, k, nullptr);
+            check_cuda(cudaGetLastError(), "BF16x3 warmup");
+            check_cuda(cudaDeviceSynchronize(), "BF16x3 warmup synchronize");
+            check_cuda(cudaEventRecord(start), "record BF16x3 start");
+            for (int i = 0; i < iterations; ++i) launch(d_a, d_b, d_c, m, cols, k, nullptr);
+            check_cuda(cudaGetLastError(), "BF16x3 timed launch");
+            check_cuda(cudaEventRecord(stop), "record BF16x3 stop");
+            check_cuda(cudaEventSynchronize(stop), "wait BF16x3 stop");
+            float ms = 0.0f;
+            check_cuda(cudaEventElapsedTime(&ms, start, stop), "BF16x3 elapsed time");
+            return ms / iterations;
+        };
+        const float advance_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance, n);
+        const float padded_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_padded, n);
+        const float pipeline_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_pipeline, n);
+        const float barrier_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_barrier, n);
+        const float prefetch_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_prefetch, n);
+        const float ws_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_warp_specialized, n);
+        const float staggered_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_staggered, n);
+        const float fragments_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_fragments, n);
+        const float split_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_split, n);
+        const float combined_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_combined, n);
+        const float mma_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_mma, n);
+        const float tail_average_ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_tail, n);
+        const float auto_average_ms = time_bf16x3(automatic, n);
+        const double advance_gflops = 2.0 * static_cast<double>(m) * n * k / (advance_average_ms * 1.0e6);
+        const double padded_gflops = 2.0 * static_cast<double>(m) * n * k / (padded_average_ms * 1.0e6);
+        const double pipeline_gflops = 2.0 * static_cast<double>(m) * n * k / (pipeline_average_ms * 1.0e6);
+        const double barrier_gflops = 2.0 * static_cast<double>(m) * n * k / (barrier_average_ms * 1.0e6);
+        const double prefetch_gflops = 2.0 * static_cast<double>(m) * n * k / (prefetch_average_ms * 1.0e6);
+
         // cal relative percent
         const double naive_relative_percent = 100.0 * naive_gflops / cublas_gflops;
         const double shared_mem_relative_percent = 100.0 * shared_mem_gflops / cublas_gflops;
@@ -394,6 +526,8 @@ int main()
         const double vec_reg_relative_percent = 100.0 * vec_reg_gflops / cublas_gflops;
         const double double_buf_relative_percent = 100.0 * double_buf_gflops / cublas_gflops;
         const double asychronous_relative_percent = 100.0 * asynchronous_gflops / cublas_gflops;
+        const double tile32_relative_percent = 100.0 * tile32_gflops / cublas_gflops;
+        const double advance_relative_percent = 100.0 * advance_gflops / cublas_gflops;
 
         // result output ========================================================================================
         // basic
@@ -437,7 +571,117 @@ int main()
         std::printf("asynchronous / cuBLAS: %.2f%%\n", asychronous_relative_percent);
         std::printf("asynchronous max abs error: %.8e\n", asynchronous_max_abs_error);
         std::printf("asynchronous max rel error: %.8e\n", asynchronous_max_rel_error);        
-       
+        std::printf("asynchronous-tile32: %.4f ms, %.2f GFLOPS\n", tile32_average_ms, tile32_gflops);
+        std::printf("asynchronous-tile32 / cuBLAS: %.2f%%\n", tile32_relative_percent);
+        std::printf("asynchronous-tile32 max abs error: %.8e\n", tile32_max_abs_error);
+        std::printf("asynchronous-tile32 max rel error: %.8e\n", tile32_max_rel_error);
+        std::printf("advance-bf16x3: %.4f ms, %.2f GFLOPS\n", advance_average_ms, advance_gflops);
+        std::printf("advance-bf16x3 / cuBLAS: %.2f%%\n", advance_relative_percent);
+        std::printf("advance-bf16x3 max abs error: %.8e\n", advance_max_abs_error);
+        std::printf("advance-bf16x3 max rel error: %.8e\n", advance_max_rel_error);
+        std::printf("advance-bf16x3-padded: %.4f ms, %.2f GFLOPS\n", padded_average_ms, padded_gflops);
+        std::printf("advance-bf16x3-padded / cuBLAS: %.2f%%\n", 100.0 * padded_gflops / cublas_gflops);
+        std::printf("padded speedup vs advance-bf16x3: %.3fx (bitwise identical)\n",
+                    advance_average_ms / padded_average_ms);
+        std::printf("advance-bf16x3-pipeline: %.4f ms, %.2f GFLOPS\n", pipeline_average_ms, pipeline_gflops);
+        std::printf("advance-bf16x3-pipeline / cuBLAS: %.2f%%\n", 100.0 * pipeline_gflops / cublas_gflops);
+        std::printf("pipeline speedup vs padded: %.3fx (bitwise identical)\n",
+                    padded_average_ms / pipeline_average_ms);
+        std::printf("advance-bf16x3-barrier: %.4f ms, %.2f GFLOPS\n", barrier_average_ms, barrier_gflops);
+        std::printf("advance-bf16x3-barrier / cuBLAS: %.2f%%\n", 100.0 * barrier_gflops / cublas_gflops);
+        std::printf("barrier speedup vs pipeline: %.3fx (bitwise identical)\n",
+                    pipeline_average_ms / barrier_average_ms);
+        std::printf("advance-bf16x3-prefetch: %.4f ms, %.2f GFLOPS\n", prefetch_average_ms, prefetch_gflops);
+        std::printf("advance-bf16x3-prefetch / cuBLAS: %.2f%%\n", 100.0 * prefetch_gflops / cublas_gflops);
+        std::printf("prefetch speedup vs barrier: %.3fx (bitwise identical)\n",
+                    barrier_average_ms / prefetch_average_ms);
+
+        std::printf("ws speedup vs prefetch: %.3fx (bitwise identical)\n",
+                    prefetch_average_ms / ws_average_ms);
+
+        std::printf("staggered speedup vs prefetch: %.3fx (bitwise identical)\n",
+                    prefetch_average_ms / staggered_average_ms);
+
+        // Use one timing sample per row for all three comparisons.
+        std::printf("\n%-24s %11s %10s %10s %10s %10s %12s %6s\n",
+                    "Kernel", "ms", "TFLOPS", "%cuBLAS", "xNaive", "xPrefetch", "MaxScaledErr", "Check");
+        auto print_row = [&](const char* name, float ms, float error) {
+            const double tflops = 2.0 * m * n * k / (ms * 1.0e9);
+            std::printf("%-24s %11.7f %10.4f %10.3f %10.4f %10.4f %12.5e %6s\n",
+                        name, ms, tflops, 100.0 * cublas_average_ms / ms,
+                        naive_average_ms / ms, prefetch_average_ms / ms,
+                        error, error < 5.0e-4f ? "PASS" : "FAIL");
+        };
+        print_row("cuBLAS", cublas_average_ms, max_rel_error);
+        print_row("Naive", naive_average_ms, naive_max_rel_error);
+        print_row("Shared-memory", shared_mem_average_ms, shared_mem_max_rel_error);
+        print_row("Register-tiled", reg_tile_average_ms, reg_tile_max_rel_error);
+        print_row("Vector-register", vec_reg_average_ms, vec_reg_max_rel_error);
+        print_row("Double-buffering", double_buf_average_ms, double_buf_max_rel_error);
+        print_row("Asynchronous", asynchronous_average_ms, asynchronous_max_rel_error);
+        print_row("Asynchronous-tile32", tile32_average_ms, tile32_max_rel_error);
+        // The bitwise checks above make the same CPU error valid for all BF16x3 variants.
+        print_row("BF16x3", advance_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Padded", padded_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Pipeline", pipeline_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Barrier", barrier_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Prefetch", prefetch_average_ms, advance_max_rel_error);
+        print_row("BF16x3-WS", ws_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Staggered", staggered_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Fragments", fragments_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Split", split_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Combined", combined_average_ms, advance_max_rel_error);
+        print_row("BF16x3-MMA", mma_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Tail", tail_average_ms, advance_max_rel_error);
+        print_row("BF16x3-Auto", auto_average_ms, advance_max_rel_error);
+        std::printf("Auto selected %s for %d x %d x %d\n", choice, m, n, k);
+
+        // Only the four variable-shape candidates participate in the
+        // dispatch comparison. Rotate their timing order to reduce clock bias.
+        std::printf("\nBF16x3 dispatch (M=%d, K=%d), bitwise checked against MMA, median ms\n", m, k);
+        std::printf("%6s %10s %10s %10s %10s %10s %10s %10s %10s %10s\n",
+                    "N", "cuBLAS", "Prefetch", "MMA", "Split", "Tail", "Choice", "Auto", "%cuBLAS", "%Best");
+        auto blas = [&](const float* a, const float* b, float* c, int rows, int cols,
+                        int depth, cudaStream_t) {
+            cublas_sgemm_row_major(handle, a, b, c, rows, cols, depth);
+        };
+        for (int cols : {n / 2, n, n + 1, n + 4, n + 17, n + 33, n + 49, max_n}) {
+            h_prefetch.resize(m * cols);
+            h_variant.resize(m * cols);
+            check_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_mma, h_prefetch);
+            check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_tail, "Tail differs from MMA");
+            check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_prefetch, "Prefetch differs from MMA");
+            check_variant(cuda_op_lab::sgemm::launch_sgemm_advance_split, "Split differs from MMA");
+            check_variant(automatic, "Auto differs from MMA");
+            enum { Blas, Prefetch, Mma, Split, Tail, Auto, Count };
+            constexpr int rounds = 7;
+            std::array<std::array<float, rounds>, Count> times{};
+            std::array<int, Count> order{Blas, Prefetch, Mma, Split, Tail, Auto};
+            for (int round = 0; round < rounds; ++round) {
+                std::shuffle(order.begin(), order.end(), generator);
+                for (int id : order) {
+                    float& ms = times[id][round];
+                    switch (id) {
+                    case Blas: ms = time_bf16x3(blas, cols); break;
+                    case Prefetch: ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_prefetch, cols); break;
+                    case Mma: ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_mma, cols); break;
+                    case Split: ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_split, cols); break;
+                    case Tail: ms = time_bf16x3(cuda_op_lab::sgemm::launch_sgemm_advance_tail, cols); break;
+                    case Auto: ms = time_bf16x3(automatic, cols); break;
+                    }
+                }
+            }
+            std::array<float, Count> median{};
+            for (int id : order) {
+                std::sort(times[id].begin(), times[id].end());
+                median[id] = times[id][rounds / 2];
+            }
+            const auto [ref, pf, ma, sp, ta, chosen] = median;
+            std::printf("%6d %10.5f %10.5f %10.5f %10.5f %10.5f %10s %10.5f %10.2f %10.2f\n",
+                        cols, ref, pf, ma, sp, ta, choice, chosen, 100 * ref / chosen,
+                        100 * std::min({pf, ma, sp, ta}) / chosen);
+        }
+
         // release the resource ======================================================================================
         // release cuda event
         cudaEventDestroy(start);
@@ -456,7 +700,8 @@ int main()
         return max_rel_error < 5.0e-4f && naive_max_rel_error < 5.0e-4f 
             && shared_mem_max_rel_error < 5.0e-4f && reg_tile_max_rel_error <5.0e-4f
             && vec_reg_max_rel_error < 5.0e-4f && double_buf_max_rel_error < 5.0e-4f 
-            && asynchronous_max_rel_error < 5.0e-4f ? 0 : 1;
+            && asynchronous_max_rel_error < 5.0e-4f && tile32_max_rel_error < 5.0e-4f
+            && advance_max_rel_error < 5.0e-4f ? 0 : 1;
     }
     catch (const std::exception &error) // catch all the error under cpp std
     {
