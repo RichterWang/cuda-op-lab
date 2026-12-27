@@ -18,7 +18,7 @@ __device__ __forceinline__ float warp_reduce_sum(float value)
     return value;
 }
 
-__device__ __forceinline__ float warp_reduce_min(float value)
+__device__ __forceinline__ float warp_reduce_max(float value)
 {
     #pragma unroll
     for(int i = kWarpSize / 2; i > 0; i >>=1) value = fmax(value, __shfl_xor_sync(kFullMask, value, i));
