@@ -1,6 +1,6 @@
 # Flash Attention
 
-fp32 accumulate, bf16 storage, single head-group. Measured on an RTX 3070 Ti Laptop (sm_86).
+Forward self-attention with BF16 inputs and output, FP32 accumulation, and head dimensions 64 and 128. The project targets sm_86 (RTX 3070 Ti Laptop).
 
 The operator computes `O = softmax(Q K^T / sqrt(d)) V` with an optional causal mask,
 for shapes `[batch, heads, seq_len, head_dim]`.
@@ -22,9 +22,63 @@ side by side so a version that cut traffic while losing wall time cannot hide.
 |---|---|---|
 | `v0_unfused` | three kernels, `S = QK^T` materialized to DRAM | baseline |
 | `v1_fused_row` | one block per query row, online softmax, `S` never exists | slower than v0 — see below |
-| `v2` | query tiling so a loaded K/V tile serves many rows | not written |
+| `v2a_tiled_pipelined` | eight query rows reuse a K/V tile, asynchronous K staging | original `flash_attention_v2` target and launcher |
+| `v2b_tiled_pipelined` | packed V reads and swizzled shared memory | full and lite |
+| `v3_tensorcore` | BF16 Tensor Core QK and PV, 64 queries per block, online softmax | full and lite |
+| `v3b_tensorcore` | launch-bounds experiment to change register pressure and occupancy | lite only |
 
-## Results
+V3 rounds the softmax weights to BF16 for the second matrix product. It uses
+64 K/V rows per tile for D=64 and 32 for D=128. The same row-scale ULP limit
+applies to all six kernels. The [ablation experiments](ablation/README.md)
+isolate V access patterns and the K pipeline in the V2 family.
+
+## Build and run
+
+Run these commands from the CUDA Op Lab root with the CUDA toolkit on PATH.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target bench_flash_attention bench_flash_attention_lite profile_flash_attention_v0 profile_flash_attention_v2
+ctest --test-dir build -R '^flash_attention_' --output-on-failure
+bin=build/operators/transformer_ops/flash_attention
+"$bin/bench_flash_attention_lite"
+"$bin/bench_flash_attention" results/raw/flash_attention
+```
+
+- CTest runs Lite and the V0 profiling check. Lite compares six kernels with a
+  CPU FP64 reference at N=1,31,32,33,63,64,65,129,256 for both head dimensions
+  and both masks. Non-finite values or errors above 2 BF16 ULP at the row scale
+  fail the test. It also times six representative workloads.
+- The full benchmark checks N=256 against the reference, then measures five
+  kernels on 60 workloads (B=1,2,4, H=8, N=128,512,1024,2048,4096, both head
+  dimensions and masks). It checks every timed output for NaN or Inf. Each
+  measurement uses five warmups and 30 samples. The optional output directory
+  defaults to `results/raw/flash_attention` relative to the current directory.
+  Runs replace `accuracy.csv`, `raw_timings.csv` and `summary.csv` there.
+- The V0 workspace uses `4 * B * H * N * N` bytes, up to 2 GiB on the full
+  grid. Check the summary status for skipped allocations. Speedups use V0 on
+  the same shape. HBM traffic is an algorithmic estimate.
+
+## Profiling
+
+```bash
+bin=build/operators/transformer_ops/flash_attention
+"$bin/profile_flash_attention_v0" --check
+"$bin/profile_flash_attention_v0" 2 8 2048 64 0 30 5
+"$bin/profile_flash_attention_v2" 1 8 2048 128 1
+```
+
+The first five shape arguments are B, H, N, D and causal (0 or 1).
+V0 separately times QK, softmax and PV using CUDA events. Its optional trailing
+arguments select samples and warmups. The check compares the instrumented
+copy with the original V0 on a non-default stream. Use `--ncu` before the
+shape for a launch without events. V2 launches only V2a, once by default,
+with an optional iteration count after the shape.
+
+Configure with `-DFA_V3_DEBUG_DUMP=ON` to inspect the first V3 tile via
+`v3_dump_{q,k,s,p}.bin`. This synchronizes the launcher and is off by default.
+
+## Original V0 and V1 measurements
 
 ```
 head_dim=64:   block=128  tile_n=64  shared=33808B  regs=48  local=0B  blocks/SM=2
@@ -64,8 +118,7 @@ v1 traded a non-bottleneck for two real ones:
   and the next block loads the same slab again. The `HBM GB` column shows this
   directly: 17.2 GB for v1 against 1.36 GB for v0 at `n2048 d64` dense.
 
-Both point at the same fix, which is what v2 will do: tile the queries so one
-loaded K/V tile is amortized across many query rows.
+V2 addresses both by sharing each loaded K/V tile across eight query rows.
 
 The fused algorithm is not wrong. The claim it makes — that fusion removes the
 `O(N^2)` intermediate — is true and the benchmark confirms the traffic reduction.
@@ -99,31 +152,3 @@ the fused kernel reported 1.0 on the same input. Two implementations sharing no
 arithmetic do not disagree by 7x because one has a bug that spares the other. The
 metric was reading cancellation. Normalizing by the row's largest element — the
 scale the row's arithmetic actually operated at — puts both under 0.5 ULP.
-
-## Layout
-
-```
-flash_attention.h                    shared shapes, FLOP counting, launch decls
-kernels/v0_unfused.cu                scores / softmax / PV as three kernels
-kernels/v1_fused_row.cu              one block per query row, online softmax
-benchmark/bench_flash_attention.cu   TFLOPS + traffic + accuracy, non-zero exit on fail
-```
-
-FLOP counting and the causal-triangle correction live in the header so every kernel
-and the benchmark agree on what a FLOP is. `attention_flops` counts the two GEMMs
-(`QK^T` and `PV`) at `2 N^2 d` each and halves them under a causal mask; the softmax
-itself is not counted, since it is `O(N^2)` against the GEMMs' `O(N^2 d)`.
-
-## Running
-
-```bash
-cmake -S . -B build && cmake --build build --target bench_flash_attention -j
-./build/operators/transformer_ops/flash_attention/bench_flash_attention
-```
-
-Exits non-zero if any kernel exceeds 2.0 bf16 ULP at the row scale, so it works as
-the regression test under `ctest`.
-
-The `v0` workspace is `batch * heads * N^2 * 4` bytes. Past 1 GB the benchmark skips
-v0 for that shape and reports the fused kernels alone rather than failing to
-allocate.

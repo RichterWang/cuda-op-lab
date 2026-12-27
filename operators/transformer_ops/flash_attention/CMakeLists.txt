@@ -21,39 +21,39 @@ function(add_flash_attention_kernel target_name source_file)
   )
 endfunction()
 
-# v0: unfused, three kernels, score matrix materialized in a workspace. 
 add_flash_attention_kernel(flash_attention_v0 kernels/v0_unfused.cu)
-
-# v1: fused, one block per query row, online softmax
 add_flash_attention_kernel(flash_attention_v1 kernels/v1_fused_row.cu)
+# Keep the original V2 target and launcher for existing callers and profilers.
+add_flash_attention_kernel(flash_attention_v2 kernels/v2a_tiled_pipelined.cu)
+add_flash_attention_kernel(flash_attention_v2b kernels/v2b_tiled_pipelined.cu)
+add_flash_attention_kernel(flash_attention_v3 kernels/v3_tensorcore.cu)
+add_flash_attention_kernel(flash_attention_v3b kernels/v3b_tensorcore.cu)
 
-# v2: fused, and tiling
-add_flash_attention_kernel(flash_attention_v2 kernels/v2_fusedtiled.cu)
+option(FA_V3_DEBUG_DUMP "Dump the first V3 score and probability fragments" OFF)
+if(FA_V3_DEBUG_DUMP)
+  target_compile_definitions(flash_attention_v3 PRIVATE V3_DEBUG_DUMP)
+endif()
 
-add_executable(bench_flash_attention
-  benchmark/bench_flash_attention.cu
+foreach(bench IN ITEMS bench_flash_attention bench_flash_attention_lite)
+  add_executable(${bench} benchmark/${bench}.cu)
+  target_link_libraries(${bench} PRIVATE
+    flash_attention_v0 flash_attention_v1 flash_attention_v2
+    flash_attention_v2b flash_attention_v3
+  )
+endforeach()
+target_link_libraries(bench_flash_attention_lite PRIVATE flash_attention_v3b)
+
+# Keep the 60-case timing grid and its CSV output out of routine regression runs.
+add_test(NAME flash_attention_bench COMMAND bench_flash_attention_lite)
+
+add_flash_attention_kernel(flash_attention_v0_profile kernels/v0_unfused_profile.cu)
+add_executable(profile_flash_attention_v0 benchmark/profile_v0.cu)
+target_link_libraries(profile_flash_attention_v0 PRIVATE
+  flash_attention_v0_profile flash_attention_v0
 )
+add_test(NAME flash_attention_v0_profile COMMAND profile_flash_attention_v0 --check)
 
-target_link_libraries(bench_flash_attention PRIVATE
-  flash_attention
-  flash_attention_v0
-  flash_attention_v1
-  flash_attention_v2
-)
+add_executable(profile_flash_attention_v2 benchmark/profile_v2.cu)
+target_link_libraries(profile_flash_attention_v2 PRIVATE flash_attention_v2)
 
-add_test(NAME flash_attention_bench
-  COMMAND bench_flash_attention
-)
-
-# ncu entry point for v2. Links only v2 so the mangled name is unambiguous, and
-# launches once by default so --launch-count 1 needs no --launch-skip arithmetic.
-# Deliberately not registered with add_test: this is a profiling tool, not a
-# regression check.
-add_executable(profile_flash_attention_v2
-  benchmark/profile_v2.cu
-)
-
-target_link_libraries(profile_flash_attention_v2 PRIVATE
-  flash_attention
-  flash_attention_v2
-)
+add_subdirectory(ablation EXCLUDE_FROM_ALL)

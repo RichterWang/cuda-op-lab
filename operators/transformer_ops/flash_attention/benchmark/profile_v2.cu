@@ -1,22 +1,17 @@
-// Dedicated ncu entry point for the v2 fused-tiled kernel.
+// Focused Nsight Compute entry point for V2a. With no warmup and a single
+// linked kernel, --launch-count 1 selects the requested shape directly.
 //
-// The shared bench runs v2 78 times across six shapes plus four accuracy checks,
-// so picking a specific launch there means hand-counting --launch-skip, and that
-// count breaks whenever kCases or the warmup count changes. This binary launches
-// the kernel exactly `iters` times (default 1) on one shape taken from argv, and
-// links only v2, so `-k regex:fusedtiling --launch-count 1` is unambiguous.
-//
-//   profile_v2 <batch> <heads> <seq_len> <head_dim> <causal:0|1> [iters]
+//   profile_flash_attention_v2 <batch> <heads> <seq_len> <head_dim> <causal:0|1> [iters]
 //
 // Cold cache (algorithmic traffic upper bound, ncu flushes between launches):
 //   sudo ncu -k regex:fusedtiling --launch-count 1 \
 //       --metrics dram__bytes_read.sum \
-//       ./profile_v2 1 8 2048 128 1
+//       ./profile_flash_attention_v2 1 8 2048 128 1
 //
 // Warm cache (steady state, L2 keeps K/V tiles across blocks):
 //   sudo ncu -k regex:fusedtiling --launch-skip 4 --launch-count 1 \
 //       --cache-control none --metrics dram__bytes_read.sum \
-//       ./profile_v2 1 8 2048 128 1 5
+//       ./profile_flash_attention_v2 1 8 2048 128 1 5
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
